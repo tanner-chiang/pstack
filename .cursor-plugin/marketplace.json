@@ -1,0 +1,13 @@
+{
+  "name": "cursor-plugins",
+  "owner": {
+    "name": "tanner-chiang"
+  },
+  "plugins": [
+    {
+      "name": "pstack",
+      "source": "pstack",
+      "description": "Lauren Tan’s pstack engineering workflows and principles."
+    }
+  ]
+}

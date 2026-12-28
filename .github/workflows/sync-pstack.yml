@@ -1,0 +1,118 @@
+name: Sync pstack from upstream
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate without pushing a branch or opening a pull request
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: sync-pstack
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'tanner-chiang/pstack' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      tree: ${{ steps.candidate.outputs.tree }}
+      upstream: ${{ steps.candidate.outputs.upstream }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Import only pstack sources and regenerate both targets
+        id: candidate
+        run: |
+          git clone --bare --single-branch --branch main --no-tags --filter=blob:none \
+            https://github.com/cursor/plugins.git "$RUNNER_TEMP/cursor-plugins.git"
+          bash .github/scripts/prepare-pstack-sync.sh "$RUNNER_TEMP/cursor-plugins.git"
+          git diff --cached --binary --full-index --no-renames > "$RUNNER_TEMP/pstack.patch"
+      - uses: actions/upload-artifact@v7
+        id: upload
+        if: steps.candidate.outputs.tree && !inputs.dry_run
+        with:
+          name: pstack-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pstack.patch
+          retention-days: 1
+          if-no-files-found: error
+      - name: Validate the candidate without write access
+        if: steps.candidate.outputs.tree || inputs.dry_run
+        run: |
+          npm install --no-save ajv ajv-formats fast-check@4.5.3
+          node scripts/validate-plugins.mjs
+          node scripts/check-pstack-docs.mjs
+          node --test scripts/test/*.test.mjs
+          node --disable-warning=ExperimentalWarning --test pstack/skills/*/scripts/test/*.test.ts
+          node scripts/generate-pstack-harness-trees.mjs --check
+
+  propose:
+    needs: prepare
+    if: needs.prepare.outputs.tree && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/candidate
+      - name: Propose the verified tree without executing imported code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+          TREE: ${{ needs.prepare.outputs.tree }}
+          UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+        run: |
+          set -euo pipefail
+          [[ $UPSTREAM =~ ^[0-9a-f]{40}$ && $TREE =~ ^[0-9a-f]{40}$ ]]
+          git apply --cached --whitespace=nowarn --include='pstack/*' --include='harness/pstack/*' \
+            --include='.github/pstack-upstream' "$RUNNER_TEMP/candidate/pstack.patch"
+          test "$(git write-tree)" = "$TREE"
+          test "$(git show :.github/pstack-upstream)" = "$UPSTREAM"
+          if [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/$BASE" --jq .sha) != "$GITHUB_SHA" ]]; then
+            echo 'The base branch moved during validation. Run the sync again.' >&2
+            exit 1
+          fi
+          open=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE&per_page=100" \
+            --jq '.[] | select(.head.repo.full_name == .base.repo.full_name and (.head.ref | startswith("automation/pstack-"))) | .html_url')
+          if [[ -n $open ]]; then
+            echo "Review the pending sync before starting another: $open"
+            exit 0
+          fi
+          branch="automation/pstack-${TREE:0:16}"
+          previous=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$branch" --state all --json url --jq '.[0].url // empty')
+          if [[ -n $previous ]]; then
+            echo "Already proposed: $previous"
+            exit 0
+          fi
+          existing=$(git ls-remote --heads origin "refs/heads/$branch" | cut -f1)
+          if [[ -n $existing ]]; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$existing" --jq .tree.sha)" = "$TREE"
+          else
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "chore(pstack): sync cursor/plugins@${UPSTREAM:0:12}"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$branch" \
+            --title "Sync pstack from cursor/plugins@${UPSTREAM:0:12}" \
+            --body "Source: https://github.com/cursor/plugins/commit/$UPSTREAM. Regenerated Claude Code and Codex. Node 22 checks passed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Review before merging."
